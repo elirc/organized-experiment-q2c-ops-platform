@@ -47,12 +47,12 @@
 3. `src/hooks/use-quotes.ts` — `useApproveQuote()` fires `POST /api/quotes/[quoteId]/approve`.
 4. `src/app/api/quotes/[quoteId]/approve/route.ts` — `POST()` authenticates, validates the decision payload, and calls `decideQuoteApproval()`.
 5. `src/lib/validation/quote-schemas.ts` — `decideApprovalSchema.parse()` validates the approval decision.
-6. `src/services/quote-service.ts` — `decideQuoteApproval()` verifies the caller has a pending approval row and updates that row.
+6. `src/services/quote-service.ts` — `decideQuoteApproval()` verifies the caller has a pending approval row and updates that row. **From the UI this step fails with 403**, because `demoFetch()` always sends the `ORG_ADMIN` identity and only `FINANCE`/`LEGAL` rows exist; steps 7-14 describe a call made as `finance@acme.io` or `legal@acme.io` (see "Correction to the flows above" at the end of this file).
 7. `src/repositories/quote-repository.ts` — `updateApprovalDecision()` writes the decision and `getQuoteById()` reloads the aggregate.
 8. `src/services/quote-service.ts` — `finalizeApprovedQuote()` advances the quote to `APPROVED`.
 9. `src/repositories/quote-repository.ts` — `updateQuoteStatus()` writes the status.
 10. `src/services/order-service.ts` — `createOrderFromApprovedQuote()` creates the order snapshot from quote lines.
-11. `src/repositories/order-repository.ts` — `createOrderAggregate()` inserts the order and order lines.
+11. `src/repositories/order-repository.ts` — `createOrderAggregate()` inserts the order and order lines; `createOrderFromApprovedQuote()` then records `order.created_from_quote` in the audit log.
 12. `src/repositories/quote-repository.ts` — `updateQuoteStatus()` moves the quote to `CONVERTED_TO_ORDER`.
 13. `src/repositories/audit-log-repository.ts` — `createAuditLog()` records `quote.approved_and_converted`.
 14. Returns `{ data: { quoteId, orderId } }`
@@ -71,8 +71,60 @@
 1. `src/app/api/invoices/[invoiceId]/apply-payment/route.ts` — `POST()` authenticates the finance request and validates the body.
 2. `src/lib/http/with-route-context.ts` — `withRouteContext()` resolves session, role, and tenant.
 3. `src/lib/validation/invoice-schemas.ts` — `applyPaymentSchema.parse()` validates the payload.
-4. `src/services/invoice-service.ts` — `applyPayment()` rejects invalid invoice states or overpayment and opens a transaction.
+4. `src/services/invoice-service.ts` — `applyPayment()` opens a transaction, then rejects missing invoices (404), invalid invoice states (409) or overpayment (422) inside it.
 5. `src/repositories/invoice-repository.ts` — `getInvoiceById()` loads the invoice, then `createPayment()`, `updateInvoiceBalance()`, and `createRevenueEvent()` persist the billing update.
 6. `src/repositories/workflow-job-repository.ts` — `enqueueWorkflowJob()` creates the `REVENUE_RECOGNITION` job.
 7. `src/repositories/audit-log-repository.ts` — `createAuditLog()` records the payment application.
 8. Returns `{ data: { invoiceId, paymentId, balanceCents, revenueEventId } }`
+
+## Correction to the flows above
+
+- **"Final approval converts quote into order" does not work from the UI as written.** Step 3 sends the request through `demoFetch()`, which always identifies as `ops.admin@acme.io` (`src/lib/api/demo-fetch.ts:23`). In step 6, `decideQuoteApproval()` looks for a `PENDING` row whose `approverRole` is `ORG_ADMIN` (`src/services/quote-service.ts:368`); none exists, so it returns `403 Role ORG_ADMIN has no pending approval for this quote.` (`:371`). Steps 7-14 are what happens when the same endpoint is called with `x-demo-user-email: finance@acme.io` (and then `legal@acme.io` if a legal row exists).
+- **Payment step 4 order (now corrected in place):** `applyPayment()` opens the transaction first (`src/services/invoice-service.ts:26`) and performs the status and overpayment checks inside it (`:33-39`).
+- **The "async" jobs in the last two flows are never processed.** Nothing in the repository reads `WorkflowJob`.
+
+## Failure flows
+
+### Flow: invalid quote payload
+1. `POST /api/quotes` with `contractTermMonths: 72`.
+2. `src/app/api/quotes/route.ts:26` calls `parseJson()`; `createQuoteSchema` rejects the term (`src/lib/validation/quote-schemas.ts:25`).
+3. The `ZodError` is not an `AppError`, so `src/lib/errors.ts:26-27` returns **500** with the Zod issue list serialized in `error`.
+4. Nothing is written. The repository's only schema test (`src/lib/validation/quote-schemas.test.ts`) checks `safeParse` directly, so it never sees the 500.
+
+### Flow: below-floor line
+1. `POST /api/quotes` with 5 units at 7000 cents of `prod_demo_core`.
+2. `createQuote()` loads products (`quote-service.ts:156-160`) and calls `evaluateQuoteDraft()` (`:161`).
+3. The rule for 1-99 units applies; 7000 < 7200 so `quote-policy.ts:67-68` throws **422** "Line for CORE-PLATFORM falls below the configured floor price." (Reproduced, C6a, with 100 cents.)
+4. Nothing is written; the transaction at `:163` was never opened.
+
+### Flow: deal desk denies the exception
+1. `POST /api/quotes/[quoteId]/deal-desk` with `{ "status": "DENIED_EXCEPTION", "resolutionNote": "..." }` (`resolutionNote` needs at least 5 characters, `src/lib/validation/deal-desk-schemas.ts:16`).
+2. `resolveDealDeskCase()` checks `PENDING_DEAL_DESK` outside the transaction (`quote-service.ts:290-292`).
+3. Inside the transaction (`:294`) the case becomes `DENIED_EXCEPTION`, the quote `REJECTED`, and `quote.exception_denied` is audited (`:295-313`).
+4. **200** `{ quoteId, status: "REJECTED" }`. `REJECTED` has no outgoing transitions, so the only way forward is a new quote.
+
+### Flow: one approver rejects
+1. `FINANCE` posts `{ "decision": "REJECTED" }` on a quote that needs `FINANCE` and `LEGAL`.
+2. Its row is updated and the quote becomes `REJECTED` (`quote-service.ts:375-386`).
+3. The `LEGAL` row stays `PENDING` forever; if `LEGAL` later calls the endpoint it gets **409** "This quote is not waiting on approvers." (`:364-366`).
+
+### Flow: second activation of the same order
+1. `OPS` posts `/api/orders/[orderId]/activate` twice, one after the other.
+2. The first call commits `ACTIVE`, a provisioning request, an invoice and a job.
+3. The second reads `ACTIVE` and gets **409** "Only draft orders can be activated. Current status: ACTIVE." (`src/services/order-service.ts:71-73`). Sent concurrently instead, both can pass that check (README F7).
+
+## Debugging scenarios (symptom to line)
+
+| Symptom | First place to look | Why |
+| --- | --- | --- |
+| Approve button shows "Role ORG_ADMIN has no pending approval" | `src/lib/api/demo-fetch.ts:23`, `quote-service.ts:368-372` | UI identity is fixed to `ORG_ADMIN`; only `FINANCE`/`LEGAL` rows exist |
+| Any bad request returns 500 | `src/lib/errors.ts:26-27` | Only `AppError` keeps its status; Zod and JSON errors fall through |
+| Quote stuck in `PENDING_APPROVAL` but every approval row is `APPROVED` | `quote-service.ts:402-415` | Two approvers committed concurrently; neither saw the other (README F2) |
+| Invoice balance higher than total minus sum of payments | `src/services/invoice-service.ts:49-52` | Lost update between two concurrent payments (README F1) |
+| Two invoices for one order | `src/services/order-service.ts:71-95`, `prisma/schema.prisma:344` | Concurrent activation; `Invoice.orderId` is not unique |
+| A 10.4 % discount was not routed to finance | `src/lib/money.ts:17`, `src/domain/quote-policy.ts:92` | Rounded to 10 before a strict `>` comparison |
+| Setting `legalApprovalForNonStandardTerm: false` still sends quotes to legal | `quote-policy.ts:96` | The flag is never read; any matching rule with a non-listed term triggers legal |
+| A 100-unit line far below the floor was accepted | `quote-policy.ts:44-50,67` | No rule covers 100 units, so no floor applies |
+| Duplicate `FINANCE` approval rows on one quote | `quote-service.ts:208-256` | Two submits passed the status check before either transaction committed |
+| Workflow jobs pile up in `PENDING` | `src/repositories/workflow-job-repository.ts:21` | Insert-only; there is no worker |
+| Platform admin sees an empty app | `src/lib/auth/session.ts:38-47` | Any `x-active-tenant-id` is accepted, including a mistyped one |

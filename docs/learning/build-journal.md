@@ -12,7 +12,7 @@
 
 ## Stage 3 — Domain model and tenant shape
 - Added `prisma/schema.prisma` with tenants, users, customer accounts, products, price rules, opportunities, quotes, approvals, deal desk cases, orders, provisioning requests, invoices, payments, revenue events, workflow jobs, and audit logs.
-- Added explicit `tenantId` ownership across tenant-scoped aggregates and composite uniqueness where route-safe updates need it.
+- Added explicit `tenantId` ownership across tenant-scoped aggregates and composite `@@unique([id, tenantId])` keys on four models (declared, but not referenced by any relation or query; see the retrospective at the end).
 - Why: Multi-tenancy changes the safe shape of nearly every repository query.
 
 ## Stage 4 — Auth and request boundary
@@ -176,3 +176,22 @@ What junior, mid, and senior engineers notice differently:
   `src/hooks/use-quotes.ts` around keeping the browser on the API boundary instead of reaching into services
   `docs/learning/flow-traces.md` around path accuracy and whether the traces match real function names
 - One thing a junior reviewer would approve without questioning: Treating docs as optional polish instead of verifying that they still match the shipped code.
+
+## Retrospective: journal claims vs. the code
+
+Each claim above was checked against the repository as it stands.
+
+| Journal claim | Verdict | Evidence |
+| --- | --- | --- |
+| Stage 3: "composite uniqueness where route-safe updates need it" | **Not used.** Four models declare `@@unique([id, tenantId])`, but no relation or query references them; updates are made safe by `updateMany` with `tenantId` in the `where` instead. | `prisma/schema.prisma:219,248,315,358`; `grep -rn id_tenantId src` is empty |
+| Stage 4: "explicit auth and RBAC from day one" | **RBAC yes, auth no.** Identity is a trusted header and defaults to `ORG_ADMIN` when absent. | `src/lib/auth/session.ts:25` |
+| Stage 6: "order activation, invoice generation, payment application, and revenue-trigger enqueueing" | **Implemented**, each in one transaction. Revenue triggers are enqueued and never processed. | `src/services/order-service.ts:63-124`, `src/services/invoice-service.ts:21-92` |
+| Stage 7: thin UI for "quotes, quote detail, deal desk" | **Partly usable.** The UI cannot complete any approval because it always acts as `ORG_ADMIN`; there is no UI for order activation or payments. | `src/lib/api/demo-fetch.ts:23`, `src/services/quote-service.ts:368-372` |
+| Stage 8: "focused tests for auth rejection, schema validation, state transitions, and tenant scoping" | **Accurate and minimal:** exactly 4 tests, one per item. | `docs/learning/testing-rationale.md` inventory |
+| Decision "durable workflow jobs": "Retryable, auditable, and safer" | **Half-built.** The outbox half (insert in the same transaction) exists; the worker half does not. "Requires a worker process later" is the honest line. `WorkflowJob.attempts` is never touched. | `src/repositories/workflow-job-repository.ts:21` |
+| Decision "explicit request context and repository scoping": reviewers can "prove that every query is scoped" | **Mostly true for queries, not for foreign ids in request bodies.** Price rules and amendments accept another tenant's ids. | README F6, F12 |
+| Slice 1 reviewer note: missing tenant context for platform admins | **Handled:** a platform admin without `x-active-tenant-id` gets 401. The tenant id itself is not validated. | `session.ts:38-47` |
+| Slice 4 reviewer note: "overpayment rejection" | **Correct for sequential requests only.** | README F1 |
+| Slice 5: verify that docs "still match the shipped code" | **Several did not**, now corrected in place: the UI approval flow, the payment check order, "async handoff" wording, and "leak raw exceptions". | this revision |
+
+What the journal does not mention but a reader should know: approval concurrency (README F2), rounding at thresholds (F4), two price-rule fields that do nothing (F5), and 500 responses for every validation error (F8).

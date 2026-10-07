@@ -71,3 +71,24 @@
 **What to look for:** The unauthorized `SALES` request and the expected `403`.
 **What to trace:** Imports the route from `src/app/api/invoices/[invoiceId]/apply-payment/route.ts`.
 **What a junior would likely miss:** The most important tests often target authorization or workflow invariants, not rendering.
+
+## Corrections to the steps above
+
+- **Step 6:** the include graph does let the service decide from one read, but `submitQuote()`, `resolveDealDeskCase()` and `decideQuoteApproval()` make that read with `prisma`, *before* their transaction opens (`src/services/quote-service.ts:208`, `:288`, `:362`). "One coherent decision" holds for a single request, not for two concurrent ones (README F10).
+- **Step 8:** activation is one transaction, but no downstream system "begins acting": the provisioning request and the `PROVISIONING_HANDOFF` job are rows that nothing consumes.
+- **Step 12:** the test is a good boundary test, but it is the only HTTP-level test, and it covers a 403 only.
+
+## Goal / Check ladder
+
+Work through these in order. Each has a concrete answer in the code; the expected answer follows **Check**.
+
+1. **Goal:** find out who you are when you send no headers. **Check:** `src/lib/auth/session.ts:25` plus `src/lib/auth/demo-users.ts:78` give `ORG_ADMIN` in `tenant_acme`.
+2. **Goal:** list every status code a route can return. **Check:** 200, 201, 400 (unreachable), 401, 403, 404, 409, 422, 500; the full table is in `docs/architecture/request-lifecycle.md`.
+3. **Goal:** compute the seed product's routing by hand for 5 units at 7500 cents, 12 months. **Check:** discount `round(2100/9600*100) = 22`; 22 > 20 so deal desk, 22 > 10 so finance; term 12 is allowed so no legal. Reproduced as C5.
+4. **Goal:** find the smallest unit price that still needs no approval. **Check:** any price whose rounded discount is at most 10: 8592 cents is exactly 10.5 % and rounds to 11 (finance), 8593 is 10.4896 % and rounds to 10 (no finance). Work it out from `src/lib/money.ts:17` (values confirmed with `node -e`), then confirm the floor of 7200 is irrelevant here.
+5. **Goal:** trace which rows a successful no-exception submit writes. **Check:** inside one transaction: `Quote` status twice (`APPROVED`, then `CONVERTED_TO_ORDER`), one `SalesOrder` with its `OrderLine`s, and two `AuditLog` rows (`order.created_from_quote`, `quote.approved_and_converted`) (`quote-service.ts:54-91`, `src/services/order-service.ts:22-61`).
+6. **Goal:** find where an invoice is born. **Check:** only in `activateOrder()` (`order-service.ts:88-95`), with `balanceCents = totalCents` and a due date 14 days out.
+7. **Goal:** find the read-then-write in payment application. **Check:** read at `src/services/invoice-service.ts:27`, compare at `:37`, absolute write at `:49-52`. Then explain why wrapping it in `$transaction` is not enough (README F1).
+8. **Goal:** find a config field that does nothing. **Check:** `PriceRule.legalApprovalForNonStandardTerm` (and `financeApprovalDiscountPct`); `grep -rn legalApprovalForNonStandardTerm src` only hits the Zod schema.
+9. **Goal:** find the tenant check that is missing. **Check:** `createPriceRule()` in `src/services/catalog-service.ts:47-64` never loads the product; compare with `createQuote()` at `quote-service.ts:134-154`.
+10. **Goal:** design the fix for the stranded-approval race. **Check:** any answer that makes the "are all approvals done?" decision see the other writer: lock the quote row at the start of the transaction (`SELECT ... FOR UPDATE` via `$queryRaw`) so the two approvers run one after the other, or run the transaction at `Serializable` isolation and retry on a serialization failure. A conditional status update on its own is not enough, because in this race neither transaction tries to change the quote status.
